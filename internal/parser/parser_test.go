@@ -559,6 +559,71 @@ func TestExtractFloatGermanNumbers(t *testing.T) {
 	}
 }
 
+// TestNormalizeShareCount covers the Stück/Nominale count normalizer. Unlike a
+// price or amount, a count is never a decimal fraction of itself, so a German
+// thousands dot is always dropped: "2.500" is 2500 shares, never 2.5.
+func TestNormalizeShareCount(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantText string
+		want     float64
+	}{
+		{"2.000", "2000", 2000},
+		{"3.400", "3400", 3400},
+		{"5.678", "5678", 5678},
+		{"42", "42", 42},
+		{"17", "17", 17},
+		{"9", "9", 9},
+		{"0,123456", "0.123456", 0.123456},
+		{"3.400,5", "3400.5", 3400.5},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			got := mustShareCount(tc.in)
+			if got.Float() != tc.want {
+				t.Errorf("mustShareCount(%q) = %v, want %v", tc.in, got.Float(), tc.want)
+			}
+			if got.String() != tc.wantText {
+				t.Errorf("mustShareCount(%q) renders as %q, want %q", tc.in, got.String(), tc.wantText)
+			}
+		})
+	}
+}
+
+// TestParseTradeThousandsQuantity reproduces the failing statement shape: a
+// sale of 1.350 shares whose quantity a lone dot made 1.35, leaving the gross
+// value 1,000x off and tripping the validator. Parse (not just parseTrade) is
+// used so the quantity x price identity must also hold.
+func TestParseTradeThousandsQuantity(t *testing.T) {
+	text := "Verkauf VANGUARD FTSE ALL-WLD UCI (IE00B3RBWM25/A1JX52)\n" +
+		"Ausgeführt : 1.350 St. Kurswert : 16.740,00 EUR\n" +
+		"Kurs : 12,400000 EUR Provision : 0,00 EUR\n" +
+		"Devisenkurs : 1,000000\n" +
+		"Ausführungsdatum : 15.06.2026"
+	doc := &extractor.ExtractedDocument{
+		Filename:     "trade_1350.pdf",
+		Text:         text,
+		DocumentType: "TRADE",
+	}
+
+	txns, err := Parse(doc)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if len(txns) != 1 {
+		t.Fatalf("expected 1 transaction, got %d", len(txns))
+	}
+	if txns[0].Type != "SELL" {
+		t.Errorf("Type = %q, want SELL", txns[0].Type)
+	}
+	if got := schema.Amount(txns[0].Quantity); got != 1350 {
+		t.Errorf("Quantity = %f, want 1350", got)
+	}
+	if txns[0].Quantity.String() != "1350" {
+		t.Errorf("Quantity renders as %q, want %q", txns[0].Quantity.String(), "1350")
+	}
+}
+
 // TestParseSavingsPlan tests parsing a Sammelabrechnung aus (annual savings-plan settlement).
 // The text mirrors gxpdf output: K/V, Buchtag, Valuta, Stücke/Nom., Ausf.-Kurs, Betrag.
 func TestParseSavingsPlan(t *testing.T) {
@@ -650,6 +715,32 @@ func TestParseSavingsPlan(t *testing.T) {
 	// reading it as a negative fee, so the row parses.
 	if b.Costs != nil {
 		t.Errorf("Costs = %+v, want none", b.Costs)
+	}
+}
+
+// TestParseSavingsPlanThousandsQuantity pins the row regex to accept a German
+// thousands dot in the Stücke/Nom. column; a [\d,]+ class silently dropped the
+// row instead of parsing it.
+func TestParseSavingsPlanThousandsQuantity(t *testing.T) {
+	text := "Sammelabrechnung aus\n" +
+		"Auftrags-Nr:0005500055\n" +
+		"ISIN: IE00B3RBWM25\n" +
+		"K/V Buchtag Valuta Stücke/Nom.Ausf.-Kurs Betrag\n" +
+		"Kauf 15.01.2025 17.01.2025 1.350 12,4000 EUR 16.740,00 EUR\n"
+	doc := &extractor.ExtractedDocument{Filename: "savingsplan_1350.pdf", Text: text, DocumentType: "SAVINGSPLAN"}
+
+	txs, err := parseSavingsPlan(doc)
+	if err != nil {
+		t.Fatalf("parseSavingsPlan failed: %v", err)
+	}
+	if len(txs) != 1 {
+		t.Fatalf("expected 1 transaction, got %d", len(txs))
+	}
+	if got := schema.Amount(txs[0].Quantity); got != 1350 {
+		t.Errorf("Quantity = %f, want 1350", got)
+	}
+	if got := txs[0].NetAmount.String(); got != "-16740.00" {
+		t.Errorf("NetAmount = %s, want -16740.00", got)
 	}
 }
 

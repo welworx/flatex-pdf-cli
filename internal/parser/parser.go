@@ -91,7 +91,7 @@ func parseTrade(doc *extractor.ExtractedDocument) (*schema.Transaction, error) {
 	}
 
 	// Extract quantity (executed shares)
-	quantity, err := extractFloat(text, `Ausgeführt\s*:\s*([\d\s.,]+)\s*St\.`)
+	quantity, err := extractShareCount(text, `Ausgeführt\s*:\s*([\d\s.,]+)\s*St\.`)
 	if err != nil {
 		return nil, fmt.Errorf("quantity not found: %w", err)
 	}
@@ -201,7 +201,7 @@ func parseCrypto(doc *extractor.ExtractedDocument) (*schema.Transaction, error) 
 		return nil, fmt.Errorf("trade date (Schlusstag) not found in document")
 	}
 
-	quantity, err := extractFloat(text, `davon ausgef\.:\s*([\d.,]+)\s*St\.`)
+	quantity, err := extractShareCount(text, `davon ausgef\.:\s*([\d.,]+)\s*St\.`)
 	if err != nil {
 		return nil, fmt.Errorf("executed quantity not found: %w", err)
 	}
@@ -290,7 +290,7 @@ func parseOrderConfirmation(doc *extractor.ExtractedDocument) ([]*schema.Transac
 			// has not executed, so it has an order date and no trade date;
 			// this used to be reported as the transaction's date.
 			OrderDate:  convertGermanDate(m[6]),
-			Quantity:   ptr(mustFloat(m[7])),
+			Quantity:   ptr(mustShareCount(m[7])),
 			ValidUntil: convertGermanDate(m[8]),
 			Limit:      ptr(mustFloat(m[9])),
 		})
@@ -320,7 +320,7 @@ func parseDividend(doc *extractor.ExtractedDocument) (*schema.Transaction, error
 	exDate := convertGermanDate(exDateStr)
 
 	// Extract quantity (shares held)
-	quantity, err := extractFloat(text, `St\.\s*:\s*([\d\s.,]+)\s*Brutto`)
+	quantity, err := extractShareCount(text, `St\.\s*:\s*([\d\s.,]+)\s*Brutto`)
 	if err != nil {
 		return nil, fmt.Errorf("quantity not found: %w", err)
 	}
@@ -524,7 +524,7 @@ func parseAccumulating(doc *extractor.ExtractedDocument) (*schema.Transaction, e
 	accrualDate := convertGermanDate(accrualDateStr)
 
 	// Extract quantity (shares held - St. field)
-	quantity, err := extractFloat(text, `St\.\s*:\s*([\d\s.,]+)\s*(?:Brutto|pro)`)
+	quantity, err := extractShareCount(text, `St\.\s*:\s*([\d\s.,]+)\s*(?:Brutto|pro)`)
 	if err != nil {
 		return nil, fmt.Errorf("quantity not found: %w", err)
 	}
@@ -613,7 +613,7 @@ func parseSavingsPlan(doc *extractor.ExtractedDocument) ([]*schema.Transaction, 
 
 	// Each row: K/V  Buchtag  Valuta  Stücke/Nom.  Ausf.-Kurs  EUR  Betrag  EUR
 	rowRe := regexp.MustCompile(
-		`(Kauf|Verkauf)\s+(\d{2}\.\d{2}\.\d{4})\s+(\d{2}\.\d{2}\.\d{4})\s+([\d,]+)\s+([\d.,]+)\s+EUR\s+([\d.,]+)\s+EUR`,
+		`(Kauf|Verkauf)\s+(\d{2}\.\d{2}\.\d{4})\s+(\d{2}\.\d{2}\.\d{4})\s+([\d.,]+)\s+([\d.,]+)\s+EUR\s+([\d.,]+)\s+EUR`,
 	)
 
 	var txns []*schema.Transaction
@@ -623,7 +623,7 @@ func parseSavingsPlan(doc *extractor.ExtractedDocument) ([]*schema.Transaction, 
 			tradeType = "SELL"
 		}
 
-		quantity := mustFloat(m[4])
+		quantity := mustShareCount(m[4])
 		price := mustFloat(m[5])
 		settled := mustFloat(m[6])
 
@@ -794,6 +794,33 @@ func mustFloat(s string) schema.Decimal {
 	return schema.Num(f, schema.ScaleOf(normalized))
 }
 
+// extractShareCount is extractFloat for a Stück/Nominale count: it parses with
+// normalizeShareCount rather than normalizeDecimal, so a German thousands dot
+// survives. It keeps the number of decimal places the document printed.
+func extractShareCount(text, pattern string) (schema.Decimal, error) {
+	regex := regexp.MustCompile(pattern)
+	matches := regex.FindStringSubmatch(text)
+	if len(matches) < 2 {
+		return schema.Decimal{}, fmt.Errorf("pattern not found: %s", pattern)
+	}
+
+	normalized := normalizeShareCount(matches[1])
+	f, err := strconv.ParseFloat(normalized, 64)
+	if err != nil {
+		return schema.Decimal{}, fmt.Errorf("failed to parse share count from '%s': %w", matches[1], err)
+	}
+
+	return schema.Num(f, schema.ScaleOf(normalized)), nil
+}
+
+// mustShareCount parses a share count, returning 0 on failure. See
+// normalizeShareCount for why counts get their own normalizer.
+func mustShareCount(s string) schema.Decimal {
+	normalized := normalizeShareCount(s)
+	f, _ := strconv.ParseFloat(normalized, 64)
+	return schema.Num(f, schema.ScaleOf(normalized))
+}
+
 // convertGermanDate converts "DD.MM.YYYY" to "YYYY-MM-DD" (empty if not 3 parts).
 func convertGermanDate(s string) string {
 	p := strings.Split(s, ".")
@@ -835,6 +862,19 @@ func normalizeDecimal(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// normalizeShareCount parses a Stück/Nominale share count. A share count is a
+// count, never a price, so a '.' can only be a German thousands separator:
+// "2.500" is 2500 shares, not 2.5. That is why counts do not use
+// normalizeDecimal — for prices and amounts a lone "1.234" is genuinely
+// ambiguous, but for a count it never is. Every '.' and space is dropped and
+// the decimal comma becomes a dot.
+func normalizeShareCount(s string) string {
+	s = strings.ReplaceAll(s, " ", "")
+	s = strings.ReplaceAll(s, ".", "")
+	s = strings.ReplaceAll(s, ",", ".")
+	return s
 }
 
 // extractString extracts a string from text using a regex pattern and trims whitespace.
